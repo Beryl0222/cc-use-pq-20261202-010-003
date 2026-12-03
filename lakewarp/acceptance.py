@@ -8,15 +8,25 @@ from tempfile import TemporaryDirectory
 import numpy as np
 
 from .alignment import align
-from .artifacts import Job, encode, load, replay, save
+from .artifacts import Job, MultiJob, encode, load, replay, replay_multi, save, save_multi
 from .batch import Pair, align_batch
 from .diagnostics import Direction, check_adjoint, conservation
 from .fieldcheck import evaluate
 from .events import Window, crossing_probability
 from .learning import Training, read_state, train, write_state
+from .multi import ShiftHypothesis, multi_align
 from .sensitivity import Adjustment, directional
 from .synthetic import fit_document, winter
 from .transport import Transport, transition
+
+
+def _flat_transect(scan):
+    """所有有效特征置为同一常数，制造完全无区分力的发射代价。"""
+    from lakewarp.contracts import Transect
+
+    features = np.ones(scan.features.shape)
+    return Transect(scan.station, scan.channels, scan.metres, features,
+                    np.ones(scan.features.shape, dtype=bool))
 
 
 def main() -> None:
@@ -52,6 +62,34 @@ def main() -> None:
     assert np.isclose(float(np.sum(projected.values)), float(np.sum(adjoint * sample.score)))
     boundaries = transition(sample.anchor.metres, projected.values[:, 0], projected.mask[:, 0])
     assert boundaries
+
+    # 多偏移假设：互斥候选联合对齐、路线数量去偏、联合占用投影与制品重算。
+    true_shift = sample.samples[0].shift
+    hypotheses = (
+        ShiftHypothesis("定位候选1", true_shift, 0.5),
+        ShiftHypothesis("定位候选2", true_shift - 20, 0.25),
+        ShiftHypothesis("定位候选3", true_shift + 20, 0.25),
+    )
+    multi_job = MultiJob(sample.anchor, right, hypotheses, sample.calibration,
+                         replace(contract, gradient=True))
+    joint = multi_job.run()
+    assert joint.status == "aligned" and len(joint.outcomes) == 3
+    assert abs(float(joint.weights.sum()) - 1.0) < 1e-12
+    # 真实位移候选获得最高校正权重。
+    assert joint.outcomes[0].weight == max(joint.weights)
+    # 无区分力时权重回到先验：位置代价归零、特征相同。
+    flat_hypotheses = (ShiftHypothesis("等权1", true_shift, 0.3),
+                       ShiftHypothesis("等权2", true_shift - 8, 0.7))
+    flat = multi_align(
+        _flat_transect(sample.anchor), _flat_transect(right), flat_hypotheses,
+        sample.calibration, replace(contract, position_cost=0.0, missing_cost=0.0))
+    assert np.allclose(flat.weights, [0.3, 0.7], atol=1e-9)
+    joint_caster = Transport.from_multi_alignment(joint)
+    joint_projection = joint_caster.project(sample.score, sample.available)
+    joint_adjoint = joint_caster.adjoint(np.ones_like(joint_projection.values), sample.available)
+    assert np.isclose(float(np.sum(joint_projection.values)),
+                      float(np.sum(joint_adjoint * sample.score)))
+
     pairs = tuple(Pair(entry.scan.station, sample.anchor, entry.scan,
                        replace(contract, shift=entry.shift)) for entry in sample.samples)
     plan, answer = align_batch(pairs, sample.calibration, budget=90_000, workers=3)
@@ -64,6 +102,10 @@ def main() -> None:
         actual = load(artifact)
         assert original == actual.digest and replay(actual)["consistent"]
         assert actual.cell(0, 0) == 1
+        multi_artifact = place / "multi.npz"
+        multi_digest = save_multi(multi_artifact, multi_job, joint)
+        assert load(multi_artifact).digest == multi_digest
+        assert replay_multi(load(multi_artifact))["consistent"]
         train_input = fit_document(sample)
         train_input["options"] = {"iterations": 2}
         training = Training.from_json(train_input)
@@ -75,6 +117,7 @@ def main() -> None:
         assert np.array_equal(final.profile.valid, sample.anchor.valid)
     print(encode({"aligned": len(answer), "posterior": "equal", "gradient": "checked",
                   "anchors": len(scores["rows"]), "boundaries": len(boundaries),
+                  "multi_hypotheses": len(joint.outcomes), "multi_weights": joint.weights.tolist(),
                   "training_rounds": 2, "artifact": "replayed"}).decode())
 
 

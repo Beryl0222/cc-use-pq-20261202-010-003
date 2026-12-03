@@ -34,6 +34,16 @@ class Transport:
                 "映射需要有完整路径占用概率的对齐结果")
         return cls(result.band, result.posterior)
 
+    @classmethod
+    def from_multi_alignment(cls, result) -> Transport:
+        """互斥假设的联合占用：各假设质量按校正权重加总到并集廊道，不合并路径。"""
+        from .multi import MultiAlignment
+
+        require(isinstance(result, MultiAlignment), "需要多假设联合对齐结果")
+        require(result.status == "aligned" and result.joint_posterior is not None,
+                "映射需要至少一个可达假设的联合占用概率")
+        return cls(result.band, result.joint_posterior)
+
     def _input(self, signal: object, valid: object) -> tuple[np.ndarray, np.ndarray]:
         data = as_numeric(signal, "后期网格数据", 2)
         mask = np.asarray(valid)

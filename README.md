@@ -9,6 +9,7 @@
 ```sh
 python -m lakewarp sample ./example
 python -m lakewarp align ./example/pair.json ./example/aligned.npz
+python -m lakewarp multi ./example/multi.json ./example/multi.npz
 python -m lakewarp inspect ./example/aligned.npz --cell 0 0 --replay
 python -m lakewarp evaluate ./example/aligned.npz ./example/reference.json
 python -m lakewarp project ./example/aligned.npz ./example/signal.json ./example/projected.json --boundary 0
@@ -18,6 +19,28 @@ python -m lakewarp train ./example/training.json ./example/fitted.json --resume 
 ```
 
 `python -m lakewarp --help` 列出其他入口。各子命令都有帮助。 `audit` 用于区分几何廊道、缺少共同可用波段与路径中断，加入 `--direction` 可核查特征梯度。 `crossing` 接受区间列表，每项含 `label, start_row, stop_row, low, high`，行号为从零起算的半开区间，距离为闭区间。报告为路径至少一次穿过范围的概率。 `sensitivity` 对固定网格和缺测掩码的连续参数做方向差分。
+
+## 互斥偏移假设
+
+船载定位短暂失锁时，可能存在若干互斥的离散距离偏移解释，先验来自该航次的定位记录。`multi` 入口一次接收多个偏移假设（`hypotheses`，每项含 `label, shift, prior`，先验总量固定为一）。每个假设按自己的物理候选（半径与位移）和共同波段门槛形成**独立**廊道与路径族，假设之间不允许切换偏移，因此重叠格点是来自互斥假设的质量加总，而不是一条允许中途换偏移的路径。
+
+每个可达假设额外计算一个零发射参考配分函数 `Z0`：在同一张合法格点图上把发射能量置零，步子代价与合法掩码保持固定。校正后权重为
+
+```
+w_k ∝ prior_k · exp((log Z_k − log Z0_k))
+```
+
+特征完全无区分力时 `log Z − log Z0` 与廊道几何无关，后验收敛到先验；几何半径更宽或端部缺测带来的更多合法路线不会被当成该位移更常见的证据。没有合法路径的假设仍保留标签、位移与原因（`physical-corridor`、`missing-route` 或 `missing-endpoint`），校正后权重为零，且不向联合占用或梯度贡献任何质量。
+
+算子返回每个假设的校正后权重、各自廊道与配分函数，以及共享原始坐标上的联合占用概率和对两侧特征的梯度。联合梯度是全局自由能
+
+```
+E = −T · [ log Σ_k exp(log prior_k + log Z_k − log Z0_k) + log Σ_k exp(log Z0_k) ]
+```
+
+对原特征的导数，权重随特征变化的项由包络定理相消，可通过有限差分核对。联合占用经 `Transport.from_multi_alignment` 接入同一套投影与转置算子：投影收到的仍是同一段后期信号，同一格点在加总后的共同质量上参与可用质量检验，而不是把每个假设的行分别归一再平均。
+
+假设逐条流式处理，每条独立选择 full、checkpoint 或 rolling 工作方式；预算不足以同时放下全部表时，检查点重算给出同一全局后验与梯度，不会为通过预算删除任何较低权重的有效假设。唯一额外常驻的是并集坐标上的联合输出表，该表本身超出预算时在任何计算开始前抛出 `WorkspaceLimit`。多假设制品（schema 2）固定原始观测、标定、规程、全部假设、联合数组与各假设数组，`inspect --replay` 用同一组观测及假设重算并按指纹复核。
 
 ## 数据与数值口径
 

@@ -1,7 +1,7 @@
 """合成多期观测与人工定位区间，便于离线体验。"""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 
 import numpy as np
 
@@ -86,3 +86,24 @@ def fit_document(scenario: LakeSeason) -> dict:
     return {"anchor": scenario.anchor.to_json(), "calibration": scenario.calibration.to_json(),
             "samples": [{"scan": example.scan.to_json(), "weight": example.weight, "shift": example.shift}
                         for example in scenario.samples]}
+
+
+def multi_document(scenario: LakeSeason) -> dict:
+    """同一航次的互斥定位偏移候选，先验来自该航次的定位记录（此处合成等权类先验）。"""
+    from .multi import ShiftHypothesis
+
+    true_shift = scenario.samples[0].shift
+    radius = scenario.preferences.radius
+    candidates = (true_shift, true_shift - radius * 0.6, true_shift + radius * 0.6)
+    priors = (0.5, 0.25, 0.25)
+    hypotheses = tuple(
+        ShiftHypothesis(f"定位候选{index + 1}", shift, prior)
+        for index, (shift, prior) in enumerate(zip(candidates, priors, strict=True))
+    )
+    return {
+        "left": scenario.anchor.to_json(),
+        "right": scenario.samples[0].scan.to_json(),
+        "calibration": scenario.calibration.to_json(),
+        "settings": asdict(scenario.preferences),
+        "hypotheses": [item.to_json() for item in hypotheses],
+    }

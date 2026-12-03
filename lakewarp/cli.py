@@ -11,7 +11,10 @@ from pathlib import Path
 import numpy as np
 
 from .alignment import Alignment
-from .artifacts import Artifact, Job, encode, file_json, load, replay, save, write_json
+from .artifacts import (
+    Job, MultiArtifact, MultiJob, encode, file_json, load, replay,
+    save, save_multi, write_json,
+)
 from .batch import Pair, align_batch
 from .calibration import Calibration, fit
 from .contracts import InvalidInput, Settings, Transect, exact_keys, integer, require
@@ -19,9 +22,10 @@ from .corridor import corridor
 from .diagnostics import Direction, ablation, blockage, check_adjoint, conservation
 from .fieldcheck import Reference, compare, evaluate
 from .events import Window, crossing_probability
+from .multi import MultiAlignment
 from .sensitivity import Adjustment, directional
 from .learning import Training, read_state, train, write_state
-from .synthetic import batch_document, fit_document, winter
+from .synthetic import batch_document, fit_document, multi_document, winter
 from .transport import Transport, transition
 
 
@@ -34,6 +38,7 @@ def _scenario(args: argparse.Namespace) -> int:
     args.directory.mkdir(parents=True, exist_ok=True)
     samples = {
         "pair.json": Job(scene.anchor, scene.samples[0].scan, scene.calibration, scene.preferences).to_json(),
+        "multi.json": multi_document(scene),
         "batch.json": batch_document(scene),
         "training.json": fit_document(scene),
         "reference.json": scene.labels.to_json(),
@@ -49,6 +54,14 @@ def _align(args: argparse.Namespace) -> int:
     job = Job.from_json(file_json(args.input))
     output = job.run()
     digest = save(args.output, job, output)
+    _report({**output.result(), "digest": digest, "artifact": str(args.output)})
+    return 0 if output.status == "aligned" else 2
+
+
+def _multi(args: argparse.Namespace) -> int:
+    job = MultiJob.from_json(file_json(args.input))
+    output = job.run()
+    digest = save_multi(args.output, job, output)
     _report({**output.result(), "digest": digest, "artifact": str(args.output)})
     return 0 if output.status == "aligned" else 2
 
@@ -72,7 +85,6 @@ def _read(args: argparse.Namespace) -> int:
         row["verification"] = status
     _report(row)
     return 3 if args.replay and not row["verification"]["consistent"] else 0
-
 
 def _batch(args: argparse.Namespace) -> int:
     doc = exact_keys(file_json(args.input), {"calibration", "pairs"})
@@ -136,7 +148,25 @@ def _sensitivity(args: argparse.Namespace) -> int:
     return 0
 
 
-def _recovered(file: Artifact) -> Alignment:
+def _recovered(file) -> Alignment | MultiAlignment:
+    if isinstance(file, MultiArtifact):
+        from .multi import HypothesisOutcome, union_corridor
+
+        job = file.job
+        bands = tuple(corridor(job.left, job.right,
+                               Settings(**{**asdict(job.settings), "shift": item.shift}))
+                      for item in job.hypotheses)
+        union = union_corridor(bands, job.right.count)
+        outcomes = tuple(
+            HypothesisOutcome(item.label, item.shift, item.prior, row["status"], row["reason"],
+                              bands[index], None, row.get("energy"), None, None, 0.0,
+                              float(file.matrices["hypothesis_weight"][index]))
+            for index, (item, row) in enumerate(zip(job.hypotheses, file.summary["hypotheses"],
+                                                    strict=True)))
+        return MultiAlignment(file.summary["status"], job.hypotheses, union, outcomes,
+                              file.matrices["hypothesis_weight"], file.matrices.get("posterior"),
+                              None, None, file.summary.get("energy"), (), 0,
+                              job.settings.temperature, file.summary.get("reason"))
     shape = corridor(file.job.left, file.job.right, file.job.settings)
     return Alignment(file.summary["status"], shape, None, posterior=file.matrices.get("posterior"))
 
@@ -160,7 +190,9 @@ def _evaluate(args: argparse.Namespace) -> int:
 def _project(args: argparse.Namespace) -> int:
     file = load(args.input)
     signal = exact_keys(file_json(args.signal), {"values", "valid"})
-    caster = Transport.from_alignment(_recovered(file))
+    recovered = _recovered(file)
+    caster = (Transport.from_multi_alignment(recovered) if isinstance(file, MultiArtifact)
+              else Transport.from_alignment(recovered))
     answer = caster.project(signal["values"], signal["valid"], minimum_fraction=args.fraction)
     size = answer.values.shape[1]
     row = {"values": np.where(answer.mask, answer.values, None).tolist(),
@@ -189,6 +221,10 @@ def _cli() -> argparse.ArgumentParser:
     work.add_argument("input", type=Path)
     work.add_argument("output", type=Path)
     work.set_defaults(run=_align)
+    multi = modes.add_parser("multi", help="按互斥偏移假设联合对齐一对样带并保存")
+    multi.add_argument("input", type=Path)
+    multi.add_argument("output", type=Path)
+    multi.set_defaults(run=_multi)
     read = modes.add_parser("inspect", help="检查制品、查询格点或重算")
     read.add_argument("input", type=Path)
     read.add_argument("--cell", nargs=2, type=int)

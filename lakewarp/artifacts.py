@@ -16,6 +16,7 @@ import numpy as np
 from .alignment import Alignment, align
 from .calibration import Calibration
 from .contracts import InvalidInput, Settings, Transect, exact_keys, integer, require
+from .multi import MultiAlignment, ShiftHypothesis, multi_align
 
 MAX_DOCUMENT = 32 * 1024**2
 MAX_ARTIFACT = 256 * 1024**2
@@ -102,6 +103,42 @@ class Job:
         return align(self.left, self.right, self.calibration, self.settings)
 
 
+@dataclass(frozen=True, slots=True, eq=False)
+class MultiJob:
+    left: Transect
+    right: Transect
+    hypotheses: tuple[ShiftHypothesis, ...]
+    calibration: Calibration
+    settings: Settings
+
+    @classmethod
+    def from_json(cls, raw: object) -> "MultiJob":
+        data = exact_keys(raw, {"left", "right", "hypotheses"}, {"calibration", "settings"})
+        left, right = Transect.from_json(data["left"]), Transect.from_json(data["right"])
+        order = tuple(dict.fromkeys((*left.channels, *right.channels)))
+        calibration = (Calibration.from_json(data["calibration"]) if "calibration" in data
+                       else Calibration.identity(order))
+        require(isinstance(data["hypotheses"], list) and data["hypotheses"], "hypotheses 须为非空列表")
+        hypotheses = tuple(ShiftHypothesis.from_json(item) for item in data["hypotheses"])
+        labels = [item.label for item in hypotheses]
+        require(len(labels) == len(set(labels)), "偏移假设标签重复")
+        shifts = [round(item.shift, 12) for item in hypotheses]
+        require(len(shifts) == len(set(shifts)), "偏移假设位移重复")
+        require(all(item.prior > 0 for item in hypotheses) and abs(sum(item.prior for item in hypotheses) - 1) <= 1e-9,
+                "偏移假设先验须为正且总量为一")
+        return cls(left, right, hypotheses, calibration, Settings.from_json(data.get("settings", {})))
+
+    def to_json(self) -> dict:
+        return {
+            "left": self.left.to_json(), "right": self.right.to_json(),
+            "hypotheses": [item.to_json() for item in self.hypotheses],
+            "calibration": self.calibration.to_json(), "settings": asdict(self.settings),
+        }
+
+    def run(self) -> MultiAlignment:
+        return multi_align(self.left, self.right, self.hypotheses, self.calibration, self.settings)
+
+
 def _array(value: np.ndarray) -> np.ndarray:
     require(value.dtype.kind in _STORAGE, "制品数组必须为布尔、整数或双精度浮点")
     output = np.asarray(value, dtype=_STORAGE[value.dtype.kind], order="C")
@@ -145,6 +182,57 @@ def save(path: Path, job: Job, answer: Alignment) -> str:
     description = {key: _describe(value) for key, value in arrays.items()}
     summary = _summary(answer)
     body = {"schema": 1, "job": job.to_json(), "summary": summary, "arrays": description}
+    digest = checksum(encode(body))
+    body["digest"] = digest
+    header = encode(body)
+    require(len(header) <= MAX_DOCUMENT, "制品描述超出限制")
+    require(sum(value.nbytes for value in arrays.values()) + len(header) <= MAX_ARTIFACT,
+            "制品超出限制")
+    def write(stream) -> None:
+        with zipfile.ZipFile(stream, mode="w", compression=zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("manifest.json", header)
+            for key, value in arrays.items():
+                with archive.open(key + ".npy", mode="w") as output:
+                    np.lib.format.write_array(output, value, allow_pickle=False)
+    write_atomic(path, write)
+    return digest
+
+
+def _multi_arrays(answer: MultiAlignment) -> dict[str, np.ndarray]:
+    values: dict[str, np.ndarray] = {
+        "starts": answer.band.starts,
+        "ends": answer.band.ends,
+        "offsets": answer.band.offsets,
+        "hypothesis_weight": answer.weights,
+    }
+    if answer.joint_posterior is not None:
+        values["posterior"] = answer.joint_posterior
+    if answer.left_gradient is not None:
+        values["left_gradient"] = np.asarray(answer.left_gradient)
+    if answer.right_gradient is not None:
+        values["right_gradient"] = np.asarray(answer.right_gradient)
+    for index, outcome in enumerate(answer.outcomes):
+        prefix = f"hyp{index}_"
+        values[prefix + "starts"] = (outcome.band.starts if outcome.band is not None
+                                     else np.zeros(answer.band.left_count, dtype=np.int64))
+        values[prefix + "ends"] = (outcome.band.ends if outcome.band is not None
+                                   else np.zeros_like(values[prefix + "starts"]))
+        values[prefix + "offsets"] = (outcome.band.offsets if outcome.band is not None
+                                      else np.zeros(answer.band.left_count + 1, dtype=np.int64))
+        if outcome.posterior is not None:
+            values[prefix + "posterior"] = outcome.posterior
+        if outcome.left_gradient is not None:
+            values[prefix + "left_gradient"] = outcome.left_gradient
+        if outcome.right_gradient is not None:
+            values[prefix + "right_gradient"] = outcome.right_gradient
+    return {key: _array(array) for key, array in values.items()}
+
+
+def save_multi(path: Path, job: MultiJob, answer: MultiAlignment) -> str:
+    arrays = _multi_arrays(answer)
+    description = {key: _describe(value) for key, value in arrays.items()}
+    body = {"schema": 2, "kind": "multi", "job": job.to_json(),
+            "summary": answer.result(), "arrays": description}
     digest = checksum(encode(body))
     body["digest"] = digest
     header = encode(body)
@@ -241,7 +329,20 @@ def _check_geometry(artifact: Artifact) -> None:
     require({key: a.shape for key, a in arrays.items()} == sizes, "制品输出与运行配置不一致")
 
 
-def load(path: Path) -> Artifact:
+def load(path: Path):
+    try:
+        with zipfile.ZipFile(path) as archive:
+            require("manifest.json" in archive.namelist(), "制品清单缺失")
+            manifest = decode(archive.read("manifest.json"))
+        require(isinstance(manifest, dict) and "schema" in manifest, "制品清单结构不符")
+        if manifest["schema"] == 2:
+            return _load_multi(path)
+        return _load_single(path)
+    except (OSError, zipfile.BadZipFile, TypeError, ValueError, KeyError, EOFError) as exc:
+        raise InvalidInput(f"无法读取对齐制品: {exc}") from exc
+
+
+def _load_single(path: Path) -> Artifact:
     try:
         with zipfile.ZipFile(path) as archive:
             entries = archive.infolist()
@@ -268,7 +369,136 @@ def load(path: Path) -> Artifact:
         raise InvalidInput(f"无法读取对齐制品: {exc}") from exc
 
 
-def replay(file: Artifact) -> dict:
+@dataclass(slots=True, eq=False)
+class MultiArtifact:
+    job: MultiJob
+    summary: dict
+    matrices: dict[str, np.ndarray]
+    digest: str
+
+    def cell(self, row: int, col: int) -> float | None:
+        i = integer(row, "前期行号", 0, self.job.left.count - 1)
+        j = integer(col, "后期行号", 0, self.job.right.count - 1)
+        data = self.matrices
+        if "posterior" not in data:
+            return None
+        if not data["starts"][i] <= j < data["ends"][i]:
+            return 0.0
+        index = int(data["offsets"][i] + j - data["starts"][i])
+        return float(data["posterior"][index])
+
+    def hypothesis_weight(self, label: str) -> float | None:
+        for index, item in enumerate(self.job.hypotheses):
+            if item.label == label:
+                return float(self.matrices["hypothesis_weight"][index])
+        return None
+
+
+def _check_multi_geometry(artifact: MultiArtifact) -> None:
+    from .corridor import corridor
+    from .multi import union_corridor
+
+    job = artifact.job
+    arrays = artifact.matrices
+    bands = tuple(corridor(job.left, job.right,
+                           Settings(**{**asdict(job.settings), "shift": item.shift}))
+                  for item in job.hypotheses)
+    union = union_corridor(bands, job.right.count)
+    for field in ("starts", "ends", "offsets"):
+        require(np.array_equal(arrays[field], getattr(union, field)), "联合坐标与观测及假设不一致")
+    require(artifact.summary.get("geometry") == union.geometry(), "联合统计与坐标不一致")
+    require(artifact.summary.get("status") in ("aligned", "unreachable"), "未知对齐状态")
+    n, m = union.left_count, union.right_count
+    count = len(job.hypotheses)
+    require(arrays["hypothesis_weight"].shape == (count,), "假设权重长度不符")
+    recorded = artifact.summary.get("hypotheses", [])
+    require(isinstance(recorded, list) and len(recorded) == count, "摘要中的假设条目数量不符")
+    for index, (hypothesis, row) in enumerate(zip(job.hypotheses, recorded, strict=True)):
+        require(row["label"] == hypothesis.label and row["shift"] == hypothesis.shift
+                and row["prior"] == hypothesis.prior, "假设条目与作业不一致")
+        prefix = f"hyp{index}_"
+        band = bands[index]
+        for field in ("starts", "ends", "offsets"):
+            require(np.array_equal(arrays[prefix + field], getattr(band, field)),
+                    f"假设 {hypothesis.label} 的廊道坐标不一致")
+        if row["status"] == "aligned" and job.settings.posterior:
+            require(arrays[prefix + "posterior"].shape == (band.cells,),
+                    f"假设 {hypothesis.label} 的后验尺寸不符")
+    if artifact.summary["status"] == "aligned" and job.settings.posterior:
+        require(arrays["posterior"].shape == (union.cells,), "联合后验尺寸不符")
+    if job.settings.gradient:
+        require(arrays["left_gradient"].shape == (n, len(job.left.channels)), "联合左梯度尺寸不符")
+        require(arrays["right_gradient"].shape == (m, len(job.right.channels)), "联合右梯度尺寸不符")
+
+
+def _load_multi(path: Path) -> MultiArtifact:
+    with zipfile.ZipFile(path) as archive:
+        entries = archive.infolist()
+        filenames = {entry.filename for entry in entries}
+        require("manifest.json" in filenames and archive.getinfo("manifest.json").file_size <= MAX_DOCUMENT,
+                "制品清单缺失或过大")
+        manifest = exact_keys(decode(archive.read("manifest.json")),
+                              {"schema", "kind", "digest", "job", "summary", "arrays"})
+        digest = manifest.pop("digest")
+        require(manifest["schema"] == 2 and manifest["kind"] == "multi", "多假设制品类型不符")
+        require(digest == checksum(encode(manifest)), "制品清单指纹不符")
+        record = manifest["arrays"]
+        require(isinstance(record, dict) and {"starts", "ends", "offsets", "hypothesis_weight"} <= set(record),
+                "多假设数组清单不符")
+        require(sum(item.file_size for item in entries) <= MAX_ARTIFACT + 16_384, "制品文件过大")
+        require(filenames == {"manifest.json", *(key + ".npy" for key in record)}, "制品成员不符")
+        arrays = {key: _read_npy(archive.read(key + ".npy"), meta) for key, meta in record.items()}
+    found = MultiArtifact(MultiJob.from_json(manifest["job"]), manifest["summary"], arrays, digest)
+    _check_multi_geometry(found)
+    return found
+
+
+def replay_multi(file: MultiArtifact) -> dict:
+    current = file.job.run()
+    old = file.matrices
+    regenerated = _multi_arrays(current)
+    same_fields = old.keys() == regenerated.keys()
+    changed = set(old) ^ set(regenerated)
+    for key in old.keys() & regenerated.keys():
+        a, b = old[key], regenerated[key]
+        if a.shape != b.shape or a.dtype != b.dtype:
+            changed.add(key)
+            continue
+        close = (np.allclose(a, b, rtol=1e-11, atol=1e-12, equal_nan=True)
+                 if a.dtype.kind == "f" else np.array_equal(a, b))
+        if not close:
+            changed.add(key)
+    actual = current.result()
+    recorded = file.summary
+    summary_match = (recorded["status"] == actual["status"] and recorded["reason"] == actual["reason"]
+                     and _close_optional(recorded.get("energy"), actual.get("energy"))
+                     and np.allclose(recorded["geometry"]["cells"], actual["geometry"]["cells"]))
+    if summary_match:
+        for old_row, new_row in zip(recorded["hypotheses"], actual["hypotheses"], strict=True):
+            summary_match = (old_row["label"] == new_row["label"]
+                             and old_row["status"] == new_row["status"]
+                             and old_row["reason"] == new_row["reason"]
+                             and _close_optional(old_row["weight"], new_row["weight"])
+                             and _close_optional(old_row["energy"], new_row["energy"]))
+            if not summary_match:
+                break
+    return {"digest": file.digest, "consistent": bool(same_fields and not changed and summary_match),
+            "changed_arrays": sorted(changed), "summary_match": bool(summary_match), "replayed": actual}
+
+
+def _close_optional(a, b) -> bool:
+    if a is None or b is None:
+        return a is None and b is None
+    return bool(np.isclose(a, b, rtol=1e-11, atol=1e-12))
+
+
+def replay(file) -> dict:
+    if isinstance(file, MultiArtifact):
+        return replay_multi(file)
+    return _replay_single(file)
+
+
+def _replay_single(file: Artifact) -> dict:
     current = file.job.run()
     old = file.matrices
     regenerated = _arrays(current)

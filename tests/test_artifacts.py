@@ -119,7 +119,9 @@ class ArtifactTest(unittest.TestCase):
             result = subprocess.run([*command,*map(str,args)],capture_output=True,text=True,check=True)
             return json.loads(result.stdout)
         outputs = execute("sample",self.path,"--count",20)
-        self.assertEqual(set(outputs["files"]),{"pair.json","batch.json","training.json","reference.json","signal.json"})
+        self.assertEqual(set(outputs["files"]),
+                         {"pair.json", "multi.json", "batch.json", "training.json",
+                          "reference.json", "signal.json"})
         result = execute("align",self.path/"pair.json",self.file)
         self.assertEqual(result["status"],"aligned")
         inspect = execute("inspect",self.file,"--cell",0,0,"--replay")
